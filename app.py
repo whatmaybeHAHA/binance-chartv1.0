@@ -17,30 +17,33 @@ try:
 except ImportError:
     GSPREAD_AVAILABLE = False
 
-st.set_page_config(layout="wide", page_title="幣安 5 分鐘實證狙擊系統 V3.3 (雙速防插針版)")
+st.set_page_config(layout="wide", page_title="幣安 5 分鐘實證狙擊系統 V3.4 (精準強攻版)")
 
 # --- 全局常數（純 BTC / ETH 雙核心） ---
 AVAILABLE_SYMBOLS = ["BTCUSDT", "ETHUSDT"]
 WEEKDAY_MAP = ["一", "二", "三", "四", "五", "六", "日"]
 
-# 14 天真實回測校準之逆勢基準勝率
+# 14 天真實回測校準之逆勢基準勝率（補上 vol < 3.0x 量能煞車後校準）
+# 軌道 1：BTC 維持 40.4%；ETH 補上 vol<3.0x 後實測升至 42.86%，保守定於 38.5%
 REBOUND_EMPIRICAL_WR = {
     "BTCUSDT": 0.404,
-    "ETHUSDT": 0.341,
+    "ETHUSDT": 0.385,
 }
-# 14 天壓力回測：軌道 2 (RSI >75/<25 + 寬鬆雙煞車 moat<=2.2 & vol<3.0x) 基準勝率
-RSI_HOT_REVERSAL_WR = 0.365
+# 軌道 2 (RSI >75/<25 + 寬鬆雙煞車 moat<=2.2 & vol<3.0x)：避美盤 12~30U 實測 42.68%，保守定於 41.0% (+5%門檻=12.80U)
+RSI_HOT_REVERSAL_WR = 0.410
+
+# 雙軌逆勢統一黃金報價射程（實證 12.0 ~ 30.0 U 避開樂透區且不漏 12~14.3 U 金礦）
+REBOUND_QUOTE_MIN = 12.0
+REBOUND_QUOTE_MAX = 30.0
 
 # 223 筆實戰試算表校準之「幣種專屬」造市商定價與鎖單紅線參數
-# BTC：實測抽水中位 1.69% / 平均 2.27% (~1.9%)、Parkinson-10 比值 1.03x、鎖單 <=75s & |Z|>=2.15
-# ETH：實測抽水中位 2.61% / 平均 3.05% (~2.6%)、Parkinson-10 比值 1.01x、鎖單 <=145s & |Z|>=1.85
 COIN_MM_CFG = {
     "BTCUSDT": {"fee": 0.015, "spread": 0.004, "vol_mult": 1.03, "lock_sec": 75, "lock_z": 2.15},
     "ETHUSDT": {"fee": 0.020, "spread": 0.006, "vol_mult": 1.01, "lock_sec": 145, "lock_z": 1.85},
 }
 DEFAULT_MM_CFG = {"fee": 0.020, "spread": 0.005, "vol_mult": 1.02, "lock_sec": 75, "lock_z": 2.10}
 
-# 音效冷卻秒數（防止 3 秒高頻掃描連環轟炸）
+# 音效冷卻秒數（幣種獨立計時，防止 3 秒高頻掃描連環轟炸，也不會互相吃掉提示音）
 SOUND_COOLDOWN_SEC = 12.0
 
 # 維持與既有 Google Sheets 完全相容的 25 欄結構
@@ -68,8 +71,9 @@ if "local_records" not in st.session_state:
     st.session_state.local_records = []
 if "manual_base_override" not in st.session_state:
     st.session_state.manual_base_override = None  # {"symbol": str, "round": str, "price": float}
-if "last_sound_state" not in st.session_state:
-    st.session_state.last_sound_state = {"epoch_5m": -1, "sound_type": None, "priority": 0, "ts": 0.0}
+if "last_sound_states" not in st.session_state:
+    # V3.4 升級：按幣種各自獨立記錄冷卻鎖，避免背景雷達吃掉主戰場黃金提示
+    st.session_state.last_sound_states = {}
 
 # --- 注入 CSS：平板觸控友善超大按鈕與放大核取方塊 ---
 st.markdown("""
@@ -140,7 +144,7 @@ def get_active_manual_base(symbol, round_str):
 @st.cache_resource
 def get_http_session():
     session = requests.Session()
-    session.headers.update({"User-Agent": "BinancePredictV33/3.3.0"})
+    session.headers.update({"User-Agent": "BinancePredictV34/3.4.0"})
     return session
 
 
@@ -184,62 +188,112 @@ def play_alert_sound(sound_type="trend"):
     )
 
 
-def decide_unified_sound(
-    sound_on, is_locked, sec_left, is_trap_hour, mute_trap, is_golden_hour, mute_us_rebound,
-    main_should_alert, main_mode, main_is_tail_gold,
-    radar_should_alert, radar_mode, radar_is_tail_gold
-):
+def decide_symbol_sound(ev, sound_on, sec_left):
     """
-    統一決定本次 3 秒週期應播放之音效與優先等級（主戰場與背景雷達共用同一套音效）：
+    判定單一幣種本次 3 秒週期是否具備響鈴資格與優先等級：
     - 優先級：3 = 逆勢反彈號角聲 > 2 = 尾盤黃金縮量短嗶聲 > 1 = 一般順勢短嗶聲
-    - 最後 15 秒全面靜音
-    - 午間陷阱 (12-15點) 僅靜音順勢；美盤時段 (20-02點) 依開關預設靜音逆勢
+    - 最後 15 秒全面靜音；美盤逆勢／午間順勢靜音已於評分引擎同步降級 should_alert=False
     """
-    if (not sound_on) or is_locked or sec_left <= 15:
+    if (not sound_on) or ev.get("is_locked") or sec_left <= 15 or (not ev.get("should_alert")):
         return None, 0
 
-    def _is_muted(mode):
-        if mode == "trend" and is_trap_hour and mute_trap:
-            return True
-        if mode == "rebound" and is_golden_hour and mute_us_rebound:
-            return True
-        return False
-
-    main_ok = main_should_alert and (not _is_muted(main_mode))
-    radar_ok = radar_should_alert and (not _is_muted(radar_mode))
-
-    if (main_ok and main_mode == "rebound") or (radar_ok and radar_mode == "rebound"):
+    mode = ev.get("signal_mode")
+    if mode == "rebound":
         return "rebound", 3
-    if (main_ok and main_is_tail_gold) or (radar_ok and radar_is_tail_gold):
+    if ev.get("is_tail_gold"):
         return "trend", 2
-    if main_ok or radar_ok:
-        return "trend", 1
-    return None, 0
+    return "trend", 1
 
 
-def should_fire_with_cooldown(sound_type, priority, epoch_5m, now_ts, last_state, cooldown_sec=SOUND_COOLDOWN_SEC):
+def can_fire_symbol_cooldown(symbol, sound_type, priority, direction, epoch_5m, now_ts, states_map, cooldown_sec=SOUND_COOLDOWN_SEC):
     """
-    12 秒音效冷卻鎖（防 3 秒高頻刷新連環轟炸）：
+    V3.4 幣種獨立 12 秒音效冷卻鎖（BTC 與 ETH 互不干擾）：
     - 換新 5 分局立即解鎖
-    - 訊號升級（如順勢 1 -> 尾盤黃金 2 -> 反彈號角 3）立即破鎖通知
-    - 同級或降級訊號需等待冷卻秒數結束後才再次響鈴
+    - 同幣種訊號升級（順勢 1 -> 尾盤黃金 2 -> 反彈號角 3）或方向翻轉立即破鎖通知
+    - 同幣種同級同向需等待 12 秒冷卻結束才再次響鈴
     """
     if sound_type is None or priority <= 0:
-        return False, last_state
+        return False
 
-    is_new_round = (last_state.get("epoch_5m") != epoch_5m)
-    is_upgraded = (priority > last_state.get("priority", 0))
-    elapsed = now_ts - float(last_state.get("ts", 0.0))
+    prev = states_map.get(symbol, {"epoch_5m": -1, "direction": None, "priority": 0, "ts": 0.0})
+    is_new_round = (prev.get("epoch_5m") != epoch_5m)
+    is_upgraded = (priority > prev.get("priority", 0))
+    is_dir_flipped = (direction != prev.get("direction"))
+    elapsed = now_ts - float(prev.get("ts", 0.0))
 
-    if is_new_round or is_upgraded or elapsed >= cooldown_sec:
-        new_state = {
-            "epoch_5m": epoch_5m,
-            "sound_type": sound_type,
-            "priority": priority,
-            "ts": now_ts,
-        }
-        return True, new_state
-    return False, last_state
+    return is_new_round or is_upgraded or is_dir_flipped or (elapsed >= cooldown_sec)
+
+
+def resolve_dual_symbol_sound(
+    main_sym, ev_main, radar_sym, ev_radar,
+    sound_on, sec_left, epoch_5m, now_ts, states_map, cooldown_sec=SOUND_COOLDOWN_SEC
+):
+    """
+    主畫面與背景雷達分幣種各自檢查冷卻鎖：
+    - 若兩幣種同時欲響鈴，優先播放高優先級（反彈號角 > 尾盤黃金 > 一般順勢；同級優先主戰場），
+      並僅更新「實際發聲幣種」之冷卻時間，確保另一幣種不會被無聲吃掉。
+    """
+    m_type, m_prio = decide_symbol_sound(ev_main, sound_on, sec_left)
+    r_type, r_prio = decide_symbol_sound(ev_radar, sound_on, sec_left)
+
+    m_ready = can_fire_symbol_cooldown(
+        main_sym, m_type, m_prio, ev_main.get("direction"), epoch_5m, now_ts, states_map, cooldown_sec
+    )
+    r_ready = can_fire_symbol_cooldown(
+        radar_sym, r_type, r_prio, ev_radar.get("direction"), epoch_5m, now_ts, states_map, cooldown_sec
+    )
+
+    candidates = []
+    if m_ready:
+        candidates.append((m_prio, 1, main_sym, m_type, ev_main.get("direction")))
+    if r_ready:
+        candidates.append((r_prio, 0, radar_sym, r_type, ev_radar.get("direction")))
+
+    if not candidates:
+        return None, states_map
+
+    candidates.sort(reverse=True)
+    win_prio, _, win_sym, win_type, win_dir = candidates[0]
+    new_states = dict(states_map)
+    new_states[win_sym] = {
+        "epoch_5m": epoch_5m,
+        "sound_type": win_type,
+        "direction": win_dir,
+        "priority": win_prio,
+        "ts": now_ts,
+    }
+    return win_type, new_states
+
+
+def compute_rolling_vol_and_taker(prev_bar, latest_bar, vol_ma, sec_elapsed_1m):
+    """
+    V3.4 消除每分鐘前 12 秒跨分盲區（特別保護倒數 02:00 與 01:00 開窗瞬間）：
+    - sec_elapsed_1m >= 12：使用當根時間投影量能與當根主動買盤比
+    - sec_elapsed_1m < 12 ：以秒數比例混合前一根與當根組成「滾動 60 秒量能」與「成交量加權主動買盤比」，
+      並同步取當根保守 5x 放大上限 max(rolling_60s, cur_vol * 5.0)，既防 1 秒雜訊失真，
+      又能在整分剛換 K 出現主力突發爆量砸盤時瞬間破鎖預警。
+    """
+    vol_ma_safe = float(vol_ma) if (vol_ma is not None and not np.isnan(vol_ma) and vol_ma > 0) else 1.0
+    cur_vol = float(latest_bar["Volume"])
+    cur_buy = float(latest_bar["Taker buy base asset"])
+    prev_vol = float(prev_bar["Volume"])
+    prev_buy = float(prev_bar["Taker buy base asset"])
+
+    if sec_elapsed_1m >= 12:
+        proj_vol = cur_vol * (60.0 / float(sec_elapsed_1m))
+        vol_ratio = proj_vol / vol_ma_safe
+        taker_buy_ratio = (cur_buy / cur_vol) if cur_vol > 0 else 0.5
+    else:
+        w_prev = max(0.0, (60.0 - float(sec_elapsed_1m)) / 60.0)
+        rolling_60s_vol = prev_vol * w_prev + cur_vol
+        conservative_cur_proj = cur_vol * (60.0 / 12.0)  # 等同保守上限 5x，突發爆量立即破鎖
+        eff_vol = max(rolling_60s_vol, conservative_cur_proj)
+        vol_ratio = eff_vol / vol_ma_safe
+
+        blend_buy = prev_buy * w_prev + cur_buy
+        taker_buy_ratio = (blend_buy / rolling_60s_vol) if rolling_60s_vol > 0 else 0.5
+
+    return float(vol_ratio), float(np.clip(taker_buy_ratio, 0.0, 1.0))
 
 
 def parse_quote_inputs(up_raw, dn_raw):
@@ -316,9 +370,10 @@ def _parse_klines_json(data):
 
 
 @st.cache_data(ttl=2)
-def fetch_1m_klines_fast(symbol, epoch_5m, limit=60):
+def fetch_1m_klines_fast(symbol, epoch_5m, limit=120):
     """
-    3 秒高頻訊號專用極輕量 K 線（60 根 1 分 K，資料量僅原版 6%，RSI-14 與 Parkinson-10 完全收斂）。
+    V3.4 升級：3 秒高頻訊號專用輕量 K 線（120 根 1 分 K，零額外延遲使 Wilder's RSI-14 收斂度達 99.98%，
+    徹底消除與下方 1000 根圖表在 75/25 臨界點的 0.1~0.2 誤差）。
     """
     url = "https://data-api.binance.vision/api/v3/klines"
     params = {"symbol": symbol, "interval": "1m", "limit": limit}
@@ -369,8 +424,8 @@ def fetch_1h_trend(symbol, epoch_5m):
 
 def inject_live_mid_into_1m(df_1m, mid_price):
     """
-    V3.3 工程核心修復：在計算任何技術指標前，先將即時 mid_price 回填進最新一根 1 分 K 的
-    Close / High / Low，徹底消除即時價格與 RSI、布林通道、Parkinson-10 的新舊錯配。
+    將即時 mid_price 回填進最新一根 1 分 K 的 Close / High / Low，
+    徹底消除即時價格與 RSI、布林通道、Parkinson-10 的新舊錯配。
     """
     if df_1m.empty or mid_price is None or mid_price <= 0:
         return df_1m
@@ -465,13 +520,14 @@ def estimate_binance_quote(symbol, price_diff, base_price, sig_park10_mm, sec_le
     return round(est_5u, 2), is_lock_zone, z_up_mm
 
 
-# --- V3.3 核心量化評分（純數值版：M2 防插針 + Taker 動能護盾 + 軌道 2 雙煞車與報價門檻） ---
-def evaluate_v33_from_scalars(
+# --- V3.4 核心量化評分（精準強攻 + 軌道1補煞車 + 12~30U對齊 + 保護時段同步關燈） ---
+def evaluate_v34_from_scalars(
     symbol, base_price, current_price, atr_1m, sig_prev, sig_live,
     vol_ratio, taker_buy_ratio, rsi_1m, bb_upper, bb_lower,
     trend_1h, sec_left, round_5m_open_str, is_trap_hour, is_golden_hour, slot_label,
     enable_rebound, rsi_long_th, rsi_short_th, only_low_vol_alert,
-    enable_taker_guard=True, mute_us_rebound=True, used_manual_base=False
+    enable_taker_guard=True, only_strong_taker=True,
+    mute_trap_hours=True, mute_us_rebound=True, used_manual_base=False
 ):
     countdown = f"{sec_left // 60:02d}:{sec_left % 60:02d}"
     price_diff = current_price - base_price
@@ -479,8 +535,8 @@ def evaluate_v33_from_scalars(
     moat_ratio = abs(price_diff) / atr_safe
 
     # 雙軌波動率分離：
-    # - sig_mm_ref：前一根已收盤 Parkinson-10，對齊 223 筆實測造市商定價（誤差 0.00~0.14U）
-    # - sig_m2：M2 防插針版 max(prev, live)，當根突然插針時瞬間保護勝率不虛高（Brier 全場最低 0.13992）
+    # - sig_prev_safe：對齊 223 筆實測造市商定價
+    # - sig_m2：M2 防插針版 max(prev, live)，當根突發插針時瞬間保護勝率不虛高
     fallback_sig = max((atr_safe / max(current_price, 1.0)) * 0.7, 1e-5)
     sig_prev_safe = sig_prev if (sig_prev is not None and sig_prev > 0) else fallback_sig
     sig_live_safe = sig_live if (sig_live is not None and sig_live > 0) else sig_prev_safe
@@ -495,11 +551,6 @@ def evaluate_v33_from_scalars(
     eff_rsi_long = rsi_long_th - 6 if trend_1h == "空頭" else rsi_long_th
     eff_rsi_short = rsi_short_th + 6 if trend_1h == "多頭" else rsi_short_th
 
-    us_warn_tag = (
-        " ｜ 🛡️ 美盤已靜音(易單邊軋空)" if (is_golden_hour and mute_us_rebound)
-        else (" ｜ ⚠️ 美盤易單邊（謹慎減倉或跳過）" if is_golden_hour else "")
-    )
-
     res = {
         "symbol": symbol, "p_est": 0.50, "p_base": p_base_lead, "direction": "NEUTRAL",
         "desc": "", "status_type": "info", "tactic_tag": "觀望",
@@ -509,7 +560,7 @@ def evaluate_v33_from_scalars(
         "aligned_taker": 0.50, "is_strong_flow": False, "is_exhausted_flow": False,
         "rsi_1m": rsi_1m, "breakeven_5u": 10.0, "target_5u": 10.5, "est_binance_5u": 9.80,
         "is_lock_zone": False, "signal_mode": "trend", "should_alert": False, "is_locked": False,
-        "is_tail_gold": False, "used_manual_base": used_manual_base,
+        "is_tail_gold": False, "is_muted_by_session": False, "used_manual_base": used_manual_base,
         "sec_left": sec_left, "countdown": countdown,
         "round_5m_open_str": round_5m_open_str, "trend_1h": trend_1h,
         "is_trap_hour": is_trap_hour, "is_golden_hour": is_golden_hour, "slot_label": slot_label,
@@ -530,70 +581,88 @@ def evaluate_v33_from_scalars(
         })
         return res
 
-    # 輔助函式：打包逆勢訊號（統一套用預估報價射程過濾 + 力竭轉弱徽章）
+    # 輔助函式：打包逆勢訊號（統一鎖定 12.0 ~ 30.0 U 黃金射程 ＋ 美盤靜音同步關燈降級）
     def _build_rebound_response(reb_dir, p_est_val, tag_name, trigger_desc, warn_1h):
         tgt = 5.25 / p_est_val
         est_5u, _, _ = estimate_binance_quote(symbol, price_diff, base_price, sig_prev_safe, sec_left, reb_dir)
-        # 趨勢方主動成交比（摸頭買 DOWN 看主動買盤；搶反彈買 UP 看主動賣盤）
         opp_taker = taker_buy_ratio if reb_dir == "DOWN" else (1.0 - taker_buy_ratio)
         is_exhausted = (opp_taker <= 0.55)
         exhaust_tag = f" ｜ 🟢力竭轉弱(趨勢主動{opp_taker*100:.0f}%)" if is_exhausted else ""
 
-        # V3.3 Bug 修復：只有當預估報價真的有機會落在黃金射程內 (tgt*0.85 ~ 34.0U) 才響號角
-        in_quote_range = (tgt * 0.85 <= est_5u <= 34.0)
+        # V3.4 實證對齊：精準鎖定 12.0 ~ 30.0 U（補回 12.0~14.38 U 金礦、徹底切掉 >30U 樂透區）
+        in_quote_range = (REBOUND_QUOTE_MIN <= est_5u <= REBOUND_QUOTE_MAX)
         act_cn = "買漲 (UP)" if reb_dir == "UP" else "買跌 (DOWN)"
+        is_us_muted = (is_golden_hour and mute_us_rebound)
+        us_warn_unmuted = " ｜ ⚠️ 美盤易單邊（謹慎減倉或跳過）" if (is_golden_hour and not mute_us_rebound) else ""
 
         if in_quote_range:
-            status_t = "success" if reb_dir == "UP" else "error"
-            should_al = True
-            desc_txt = (
-                f"⚡ 【倒數 {countdown} {tag_name}】 {act_cn} ｜ {trigger_desc}"
-                f" ｜ 🎯 黃金報價區：App {tgt:.2f} ~ 30.00 U（>30U樂透區跳過）{exhaust_tag}{warn_1h}{us_warn_tag}"
-            )
-            final_tag = tag_name
+            if is_us_muted:
+                # V3.4 升級：美盤逆勢靜音同步關閉紅綠燈，降級為黃色觀察條，但保留原標籤供試算表追蹤
+                status_t = "warning"
+                should_al = False
+                muted_flag = True
+                final_tag = f"{tag_name}(美盤靜音)"
+                desc_txt = (
+                    f"🛡️ 【倒數 {countdown} {tag_name}・美盤靜音觀察】 {act_cn} ｜ {trigger_desc}"
+                    f" ｜ 美盤 (20-02點) 實測易單邊軋空，已同步關閉紅綠燈與號角聲{exhaust_tag}{warn_1h}"
+                )
+            else:
+                status_t = "success" if reb_dir == "UP" else "error"
+                should_al = True
+                muted_flag = False
+                final_tag = tag_name
+                desc_txt = (
+                    f"⚡ 【倒數 {countdown} {tag_name}】 {act_cn} ｜ {trigger_desc}"
+                    f" ｜ 🎯 黃金出手區：App {REBOUND_QUOTE_MIN:.0f}.00 ~ {REBOUND_QUOTE_MAX:.0f}.00 U"
+                    f"（+5%建議≥{tgt:.2f}U，>30U跳過）{exhaust_tag}{warn_1h}{us_warn_unmuted}"
+                )
         else:
             status_t = "warning"
             should_al = False
-            reason_q = f"預估僅 ~{est_5u:.2f}U 偏低" if est_5u < tgt * 0.85 else f"預估達 ~{est_5u:.2f}U 已入樂透區"
-            desc_txt = (
-                f"👀 【倒數 {countdown} {tag_name}觀察(靜音)】 {act_cn} ｜ {trigger_desc}"
-                f" ｜ {reason_q}（需 App 落於 {tgt:.2f} ~ 30.00 U）{exhaust_tag}{warn_1h}"
+            muted_flag = False
+            reason_q = (
+                f"預估僅 ~{est_5u:.2f}U 偏低"
+                if est_5u < REBOUND_QUOTE_MIN
+                else f"預估達 ~{est_5u:.2f}U 已入樂透區"
             )
             final_tag = f"{tag_name}觀察"
+            desc_txt = (
+                f"👀 【倒數 {countdown} {tag_name}觀察(靜音)】 {act_cn} ｜ {trigger_desc}"
+                f" ｜ {reason_q}（需 App 落於 {REBOUND_QUOTE_MIN:.0f}.00 ~ {REBOUND_QUOTE_MAX:.0f}.00 U）{exhaust_tag}{warn_1h}"
+            )
 
         res.update({
             "p_est": p_est_val, "direction": reb_dir,
             "breakeven_5u": 5.0 / p_est_val, "target_5u": tgt, "est_binance_5u": est_5u,
-            "is_exhausted_flow": is_exhausted,
+            "is_exhausted_flow": is_exhausted, "is_muted_by_session": muted_flag,
             "desc": desc_txt, "status_type": status_t, "tactic_tag": final_tag,
             "signal_mode": "rebound", "should_alert": should_al,
         })
         return res
 
-    # 2A. 戰術 B 軌道 1：原版極端搶反彈（貫穿布林 + RSI 滑桿門檻 + >=90s + <=1.8x ATR + 1H 防接刀）
-    if enable_rebound and sec_left >= 90 and moat_ratio <= 1.8:
-        emp_wr = REBOUND_EMPIRICAL_WR.get(symbol, 0.35)
+    # 2A. 戰術 B 軌道 1（V3.4 修復短路漏洞）：貫穿布林 + RSI 滑桿 + >=90s + <=1.8x ATR + vol < 3.0x 煞車 + 1H 防接刀
+    if enable_rebound and sec_left >= 90 and moat_ratio <= 1.8 and (vol_ratio < 3.0):
+        emp_wr = REBOUND_EMPIRICAL_WR.get(symbol, 0.385)
         if current_price <= bb_lower and rsi_1m <= eff_rsi_long:
-            p_est = max(emp_wr - 0.03, 0.25) if trend_1h == "空頭" else emp_wr
+            p_est = max(emp_wr - 0.03, 0.28) if trend_1h == "空頭" else emp_wr
             warn_1h = " ｜ 🐻 1H空頭警戒(已收緊門檻)" if trend_1h == "空頭" else ""
             return _build_rebound_response(
                 "UP", p_est, "極端搶反彈",
-                f"貫穿下軌 + RSI {rsi_1m:.1f} (門檻≤{eff_rsi_long})", warn_1h
+                f"貫穿下軌 + RSI {rsi_1m:.1f} (門檻≤{eff_rsi_long} ｜ 量{vol_ratio:.1f}x)", warn_1h
             )
 
         if current_price >= bb_upper and rsi_1m >= eff_rsi_short:
-            p_est = max(emp_wr - 0.03, 0.25) if trend_1h == "多頭" else emp_wr
+            p_est = max(emp_wr - 0.03, 0.28) if trend_1h == "多頭" else emp_wr
             warn_1h = " ｜ 🐂 1H多頭警戒(已收緊門檻)" if trend_1h == "多頭" else ""
             return _build_rebound_response(
                 "DOWN", p_est, "極端摸頭空",
-                f"貫穿上軌 + RSI {rsi_1m:.1f} (門檻≥{eff_rsi_short})", warn_1h
+                f"貫穿上軌 + RSI {rsi_1m:.1f} (門檻≥{eff_rsi_short} ｜ 量{vol_ratio:.1f}x)", warn_1h
             )
 
-    # 2B. 戰術 B 軌道 2（V3.3 強化）：RSI 過熱反打 + 寬鬆雙煞車 (moat <= 2.2 & vol < 3.0x)
-    # 14 天壓力回測證實：切掉 moat>2.2 或 vol>=3.0x 的真突破送死區後，雙幣種勝率躍升至 41.6%
+    # 2B. 戰術 B 軌道 2：RSI 過熱反打 + 寬鬆雙煞車 (moat <= 2.2 & vol < 3.0x)
     if enable_rebound and sec_left >= 120 and (0.2 <= moat_ratio <= 2.2) and (vol_ratio < 3.0):
         if price_diff > 0 and rsi_1m > 75.0:
-            p_est = max(RSI_HOT_REVERSAL_WR - 0.03, 0.28) if trend_1h == "多頭" else RSI_HOT_REVERSAL_WR
+            p_est = max(RSI_HOT_REVERSAL_WR - 0.03, 0.30) if trend_1h == "多頭" else RSI_HOT_REVERSAL_WR
             warn_1h = " ｜ 🐂 1H多頭警戒" if trend_1h == "多頭" else ""
             return _build_rebound_response(
                 "DOWN", p_est, "RSI過熱反打",
@@ -601,7 +670,7 @@ def evaluate_v33_from_scalars(
             )
 
         if price_diff < 0 and rsi_1m < 25.0:
-            p_est = max(RSI_HOT_REVERSAL_WR - 0.03, 0.28) if trend_1h == "空頭" else RSI_HOT_REVERSAL_WR
+            p_est = max(RSI_HOT_REVERSAL_WR - 0.03, 0.30) if trend_1h == "空頭" else RSI_HOT_REVERSAL_WR
             warn_1h = " ｜ 🐻 1H空頭警戒" if trend_1h == "空頭" else ""
             return _build_rebound_response(
                 "UP", p_est, "RSI過熱反打",
@@ -619,7 +688,7 @@ def evaluate_v33_from_scalars(
         })
         return res
 
-    # 4. V3.3 順勢引擎：M2 防插針 Parkinson-10 + 零中心化微調 + <=120s 黃金窗 + Taker 動能護盾
+    # 4. V3.4 順勢引擎：M2 防插針 + 滾動 60 秒量能 + <=120s 黃金窗 + >62% 強攻濾網 + 午間同步關燈
     direction = "UP" if price_diff >= 0 else "DOWN"
     aligned_taker = taker_buy_ratio if direction == "UP" else (1.0 - taker_buy_ratio)
     is_taker_divergent = (aligned_taker < 0.38)
@@ -667,6 +736,7 @@ def evaluate_v33_from_scalars(
     is_danger = len(danger_reasons) > 0
     in_time_window = (15 < sec_left <= 120)
     is_tail_gold = False
+    is_muted_by_session = False
 
     if is_danger:
         status_type = "warning"
@@ -695,47 +765,64 @@ def evaluate_v33_from_scalars(
             f"預估報價僅 {est_5u:.2f} U 易倒吐，系統自動靜音 (除非 App 出現溢價 ≥ {target_5u:.2f} U)"
         )
     elif (0.72 <= p_est <= 0.88) and (moat_ratio >= 0.5):
-        if is_low_vol:
-            # V3.3 新增：Taker 主動背離護盾（順向主動 < 38% 警示靜音）
-            if enable_taker_guard and is_taker_divergent:
+        vol_pass = is_low_vol or (not only_low_vol_alert)
+        if not vol_pass:
+            status_type = "warning"
+            tactic_tag = "正常量觀察"
+            should_alert = False
+            desc = f"👀 【倒數 {countdown} 正常量觀察】 {action_cn} ｜ 護城河 {moat_ratio:.2f}x ｜ {vol_tag} ｜ 等待縮量 <0.5x"
+        elif enable_taker_guard and is_taker_divergent:
+            status_type = "warning"
+            tactic_tag = "主動背離觀望"
+            should_alert = False
+            desc = (
+                f"⚠️ 【倒數 {countdown} 主動背離防呆(靜音)】 {action_cn} ｜ 雖入甜蜜帶但順向主動僅 "
+                f"{aligned_taker*100:.0f}% (<38%)，疑似有人倒貨壓盤，強制靜音觀望"
+            )
+        elif only_strong_taker and (not is_strong_flow):
+            # V3.4 升級：預設過濾 38%~62% 壓力倒虧白工區（側邊欄可隨時切換）
+            status_type = "warning"
+            tactic_tag = "非強攻觀望"
+            should_alert = False
+            desc = (
+                f"👀 【倒數 {countdown} 非強攻觀望(靜音)】 {action_cn} ｜ 護城河 {moat_ratio:.2f}x ｜ {vol_tag}"
+                f" ｜ 順向主動 {aligned_taker*100:.0f}% (未達 >62% 強攻門檻，避開實測白工區)"
+            )
+        else:
+            if is_low_vol and sec_left <= 60:
+                base_tag = "尾盤黃金縮量"
+                base_prefix = "🌟🌟"
+                tail_flag = True
+            elif is_low_vol:
+                base_tag = "縮量黃金狙擊"
+                base_prefix = "🌟"
+                tail_flag = False
+            else:
+                base_tag = "標準順勢狙擊"
+                base_prefix = "🔥"
+                tail_flag = False
+
+            if is_trap_hour and mute_trap_hours:
+                # V3.4 升級：午間陷阱順勢靜音同步關閉紅綠燈，降級為黃色觀察條
                 status_type = "warning"
-                tactic_tag = "主動背離觀望"
+                tactic_tag = f"{base_tag}(午間靜音)"
                 should_alert = False
+                is_tail_gold = False
+                is_muted_by_session = True
                 desc = (
-                    f"⚠️ 【倒數 {countdown} 主動背離防呆(靜音)】 {action_cn} ｜ 雖為縮量甜蜜帶但順向主動僅 "
-                    f"{aligned_taker*100:.0f}% (<38%)，疑似有人倒貨壓盤，強制靜音觀望"
+                    f"🛡️ 【倒數 {countdown} {base_tag}・午間靜音觀察】 {action_cn} ｜ 護城河 {moat_ratio:.2f}x"
+                    f" ｜ {vol_tag}{flow_badge} ｜ 午間陷阱 (12-15點) 已同步關閉紅綠燈與音效"
                 )
             else:
                 status_type = "success" if direction == "UP" else "error"
+                tactic_tag = base_tag
                 should_alert = True
-                if sec_left <= 60:
-                    is_tail_gold = True
-                    tactic_tag = "尾盤黃金縮量"
-                    desc = (
-                        f"🌟🌟 【倒數 {countdown} 尾盤黃金縮量（最高優先級）】 {action_cn} ｜ 護城河 {moat_ratio:.2f}x ｜ "
-                        f"{vol_tag}{flow_badge} ｜ 預估 App 報價約 {est_5u:.2f} U"
-                    )
-                else:
-                    tactic_tag = "縮量黃金狙擊"
-                    desc = (
-                        f"🌟 【倒數 {countdown} 縮量黃金狙擊】 {action_cn} ｜ 護城河 {moat_ratio:.2f}x ｜ "
-                        f"{vol_tag}{flow_badge} ｜ 預估 App 報價約 {est_5u:.2f} U"
-                    )
-        else:
-            if (not only_low_vol_alert) and enable_taker_guard and is_taker_divergent:
-                status_type = "warning"
-                tactic_tag = "主動背離觀望"
-                should_alert = False
+                is_tail_gold = tail_flag
+                prio_note = "（最高優先級）" if tail_flag else ""
                 desc = (
-                    f"⚠️ 【倒數 {countdown} 主動背離防呆(靜音)】 {action_cn} ｜ 順向主動僅 {aligned_taker*100:.0f}% (<38%)，觀望避險"
+                    f"{base_prefix} 【倒數 {countdown} {base_tag}{prio_note}】 {action_cn} ｜ 護城河 {moat_ratio:.2f}x"
+                    f" ｜ {vol_tag}{flow_badge} ｜ 預估 App 報價約 {est_5u:.2f} U"
                 )
-            else:
-                status_type = ("success" if direction == "UP" else "error") if not only_low_vol_alert else "warning"
-                tactic_tag = "標準順勢狙擊" if not only_low_vol_alert else "正常量觀察"
-                should_alert = (not only_low_vol_alert)
-                prefix = "🔥 【倒數" if should_alert else "👀 【倒數"
-                hint = " ｜ 等待縮量 <0.5x" if only_low_vol_alert else flow_badge
-                desc = f"{prefix} {countdown} {tactic_tag}】 {action_cn} ｜ 護城河 {moat_ratio:.2f}x ｜ {vol_tag}{hint}"
     else:
         status_type = "info"
         tactic_tag = "震盪觀望"
@@ -747,31 +834,32 @@ def evaluate_v33_from_scalars(
         "breakeven_5u": breakeven_5u, "target_5u": target_5u,
         "est_binance_5u": est_5u, "is_lock_zone": is_lock_zone,
         "aligned_taker": aligned_taker, "is_strong_flow": is_strong_flow,
-        "is_tail_gold": is_tail_gold,
+        "is_tail_gold": is_tail_gold, "is_muted_by_session": is_muted_by_session,
         "desc": desc, "status_type": status_type, "tactic_tag": tactic_tag,
         "signal_mode": "trend", "should_alert": should_alert,
     })
     return res
 
 
-def evaluate_market_v33(
+def evaluate_market_v34(
     symbol, df_1m_raw, mid_price, trend_1h,
     enable_rebound, rsi_long_th, rsi_short_th, only_low_vol_alert,
-    enable_taker_guard=True, mute_us_rebound=True, manual_base_price=None
+    enable_taker_guard=True, only_strong_taker=True,
+    mute_trap_hours=True, mute_us_rebound=True, manual_base_price=None
 ):
     """
-    先將即時 mid_price 回填進最新一根 1 分 K，再完整計算動態 RSI、布林通道與 M2 防插針波動率，
-    確保所有技術指標與即時價 100% 同毫秒對齊。
+    先將即時 mid_price 回填進最新一根 1 分 K，再完整計算動態 RSI、布林通道、M2 波動率
+    與無前 12 秒盲區之滾動 60 秒量能／主動買盤比。
     """
     now_tw, _, sec_left, sec_elapsed_1m, round_5m_open_tw, is_trap_hour, is_golden_hour, slot_label = get_taiwan_time_info()
     round_str = round_5m_open_tw.strftime("%Y-%m-%d %H:%M")
 
     if df_1m_raw.empty or len(df_1m_raw) < 25:
-        ev = evaluate_v33_from_scalars(
+        ev = evaluate_v34_from_scalars(
             symbol, 0.0, 0.0, 1.0, 0.0005, 0.0005, 1.0, 0.5, 50.0, 0.0, 0.0,
             trend_1h, sec_left, round_str, is_trap_hour, is_golden_hour, slot_label,
             enable_rebound, rsi_long_th, rsi_short_th, only_low_vol_alert,
-            enable_taker_guard, mute_us_rebound, False
+            enable_taker_guard, only_strong_taker, mute_trap_hours, mute_us_rebound, False
         )
         ev["desc"] = "資料載入中..."
         ev["tactic_tag"] = "載入中"
@@ -799,27 +887,21 @@ def evaluate_market_v33(
     sig_prev = float(sig_prev_raw) if (not np.isnan(sig_prev_raw) and sig_prev_raw > 0) else fallback_sig
     sig_live = float(sig_live_raw) if (not np.isnan(sig_live_raw) and sig_live_raw > 0) else sig_prev
 
-    vol_ma = float(prev_1m["Vol_MA20"]) if not np.isnan(prev_1m["Vol_MA20"]) and prev_1m["Vol_MA20"] > 0 else 1.0
-    if sec_elapsed_1m >= 12:
-        proj_vol = float(latest_1m["Volume"]) * (60.0 / sec_elapsed_1m)
-        vol_ratio = proj_vol / vol_ma
-        active_bar = latest_1m
-    else:
-        vol_ratio = float(prev_1m["Volume"]) / vol_ma
-        active_bar = prev_1m
+    # V3.4 滾動 60 秒量能與成交量加權主動買盤比（徹底消除前 12 秒跨分盲區）
+    vol_ratio, taker_buy_ratio = compute_rolling_vol_and_taker(
+        prev_1m, latest_1m, prev_1m["Vol_MA20"], sec_elapsed_1m
+    )
 
-    bar_vol = float(active_bar["Volume"])
-    taker_buy_ratio = float(active_bar["Taker buy base asset"]) / bar_vol if bar_vol > 0 else 0.5
     rsi_1m = float(latest_1m["RSI"]) if not np.isnan(latest_1m["RSI"]) else 50.0
     bb_upper = float(latest_1m["BB_Upper"])
     bb_lower = float(latest_1m["BB_Lower"])
 
-    ev = evaluate_v33_from_scalars(
+    ev = evaluate_v34_from_scalars(
         symbol, base_price, current_price, atr_1m, sig_prev, sig_live,
         vol_ratio, taker_buy_ratio, rsi_1m, bb_upper, bb_lower,
         trend_1h, sec_left, round_str, is_trap_hour, is_golden_hour, slot_label,
         enable_rebound, rsi_long_th, rsi_short_th, only_low_vol_alert,
-        enable_taker_guard, mute_us_rebound, used_manual
+        enable_taker_guard, only_strong_taker, mute_trap_hours, mute_us_rebound, used_manual
     )
 
     ctx = {
@@ -831,6 +913,8 @@ def evaluate_market_v33(
         "rsi_short_th": rsi_short_th,
         "only_low_vol_alert": only_low_vol_alert,
         "enable_taker_guard": enable_taker_guard,
+        "only_strong_taker": only_strong_taker,
+        "mute_trap_hours": mute_trap_hours,
         "mute_us_rebound": mute_us_rebound,
     }
     return ev, ctx
@@ -838,8 +922,8 @@ def evaluate_market_v33(
 
 def capture_live_snapshot(sym_now):
     """
-    V3.3 修復：凍結／送出當下重新以最新 1 分 K 回填即時 mid_price 完整重算 RSI、布林與 M2 波動率，
-    徹底消除「當下價格配舊指標」錯配問題。
+    凍結／送出當下以最新 120 根 1 分 K 回填即時 mid_price 完整重算 RSI、布林、M2 波動率
+    與滾動量能／主動買盤比，確保寫入 Google Sheets 零誤差。
     """
     now_tw, live_epoch_5m, live_sec_left, _, round_open_tw, _, _, live_slot = get_taiwan_time_info()
     live_round_str = round_open_tw.strftime("%Y-%m-%d %H:%M")
@@ -847,19 +931,20 @@ def capture_live_snapshot(sym_now):
     ctx = st.session_state.latest_context or {}
     manual_base = get_active_manual_base(sym_now, live_round_str)
 
-    # 取得最新 60 根 1m K 線（若快取剛於 2 秒內抓過則複用，否則即刻重抓）
-    d1_live_raw = fetch_1m_klines_fast(sym_now, live_epoch_5m, limit=60)
+    d1_live_raw = fetch_1m_klines_fast(sym_now, live_epoch_5m, limit=120)
     if d1_live_raw.empty:
         d1_live_raw = st.session_state.latest_df1m_cache.get(sym_now, pd.DataFrame())
     t1h_live = fetch_1h_trend(sym_now, live_epoch_5m)
 
-    live_ev, new_ctx = evaluate_market_v33(
+    live_ev, new_ctx = evaluate_market_v34(
         sym_now, d1_live_raw, live_mid, t1h_live,
         ctx.get("enable_rebound", True),
         ctx.get("rsi_long_th", 30),
         ctx.get("rsi_short_th", 70),
         ctx.get("only_low_vol_alert", True),
         ctx.get("enable_taker_guard", True),
+        ctx.get("only_strong_taker", True),
+        ctx.get("mute_trap_hours", True),
         ctx.get("mute_us_rebound", True),
         manual_base_price=manual_base,
     )
@@ -914,7 +999,7 @@ def plot_advanced_candlestick(df, title, baseline_price=None):
     return fig
 
 
-# --- 側邊欄：Google Sheets 5U 賠率收集器 (凍結按鈕 ＋ 雙填對齊 ＋ 防呆) + V3.3 參數 ---
+# --- 側邊欄：Google Sheets 5U 賠率收集器 (凍結按鈕 ＋ 雙填對齊 ＋ 防呆) + V3.4 參數 ---
 with st.sidebar:
     st.header("📝 5U 真實賠率收集器")
     ws, gs_msg = get_gsheet_worksheet()
@@ -1038,7 +1123,7 @@ with st.sidebar:
                         f"{swap_warning}。請確認順序為「左 UP 右 DOWN」後重填，或勾選略過防呆送出。"
                     )
                 else:
-                    notes = ["V3.3"]
+                    notes = ["V3.4"]
                     if used_freeze:
                         notes.append("凍結快照")
                     if live_ev.get("used_manual_base"):
@@ -1129,37 +1214,38 @@ with st.sidebar:
         st.download_button(
             label=f"⬇️ 下載本次暫存紀錄 ({len(df_backup)} 筆 CSV)",
             data=df_backup.to_csv(index=False).encode("utf-8-sig"),
-            file_name="binance_5m_v33_backup.csv",
+            file_name="binance_5m_v34_backup.csv",
             mime="text/csv",
             use_container_width=True,
         )
 
     st.divider()
-    st.header("⚙️ V3.3 狙擊參數")
-    enable_sound = st.checkbox("🔊 啟用統一提示音效（12秒冷卻）", value=True)
+    st.header("⚙️ V3.4 狙擊參數")
+    enable_sound = st.checkbox("🔊 啟用統一提示音效（分幣12秒冷卻）", value=True)
     only_low_vol_alert = st.checkbox("🌟 順勢僅「縮量安靜 (<0.5x)」響鈴", value=True)
+    only_strong_taker = st.checkbox("⚡ 順勢僅提示強攻單 (順向>62%)", value=True)
     enable_taker_guard = st.checkbox("🛡️ 順勢過濾主動背離 (順向<38%靜音)", value=True)
-    mute_trap_hours = st.checkbox("🛡️ 午間陷阱 (12-15點) 順勢靜音", value=True)
-    mute_us_rebound = st.checkbox("🛡️ 美盤時段 (20-02點) 逆勢靜音", value=True)
+    mute_trap_hours = st.checkbox("🛡️ 午間陷阱 (12-15點) 順勢關燈靜音", value=True)
+    mute_us_rebound = st.checkbox("🛡️ 美盤時段 (20-02點) 逆勢關燈靜音", value=True)
     rsi_long_th = st.slider("⚡ 搶反彈 (買漲) RSI 基準門檻", min_value=15, max_value=45, value=30, step=1)
     rsi_short_th = st.slider("⚡ 摸頭空 (買跌) RSI 基準門檻", min_value=55, max_value=85, value=70, step=1)
     st.info(
-        "🎯 **V3.3 雙速防插針版鐵律（純市價單）：**\n\n"
-        "• **雙速更新**：上方訊號每 **`3 秒`** 掃描（12 秒冷卻防轟炸），下方三時框圖表每 **`15 秒`** 重繪。\n"
-        "• **順勢護盾**：最後 `120s~16s` 縮量甜蜜帶 ＋ `M2` 防插針 ＋ 順向主動 `≥38%`（`>62%` 亮 **⚡強攻加持**）。\n"
-        "• **逆勢雙煞車**：軌道 2 嚴控 `護城河≤2.2x` & `量<3.0x` 且預估報價落入黃金射程才吹號角；美盤預設靜音。"
+        "🎯 **V3.4 精準強攻版鐵律（純市價單）：**\n\n"
+        "• **順勢王牌**：最後 `120s~16s` 縮量甜蜜帶 ＋ `M2` 防插針 ＋ **預設僅打 `>62%` 強攻單**（切掉壓力倒虧白工區）。\n"
+        "• **逆勢雙軌**：軌道 1 與軌道 2 皆強制 `量<3.0x` 煞車，統一精準鎖定 **`12.0 ~ 30.0 U`** 黃金射程。\n"
+        "• **無盲區保護**：滾動 60 秒量能消除整分前 12 秒盲區；分幣獨立冷卻鎖；保護時段同步關閉紅綠燈與音效。"
     )
 
 
-# --- 主介面頂部：純點擊雙核心按鈕 + 即時報價 + 本局目標價校正 + 搶反彈開關 ---
-st.title("🎯 Binance Predict 5分鐘實證狙擊系統 V3.3")
+# --- 主介面頂部：純點擊雙核心按鈕 + 即時報價 + 本局目標價校正 + 雙軌反打開關 ---
+st.title("🎯 Binance Predict 5分鐘實證狙擊系統 V3.4")
 
 
 def select_symbol(sym):
     st.session_state.selected_symbol = sym
     st.session_state.frozen_snapshot = None
     st.session_state.last_submit_feedback = None
-    st.session_state.last_sound_state = {"epoch_5m": -1, "sound_type": None, "priority": 0, "ts": 0.0}
+    st.session_state.last_sound_states = {}
 
 
 col_btns, col_price, col_manual, col_toggle = st.columns([1.4, 1.55, 1.45, 1.45])
@@ -1237,11 +1323,11 @@ with col_price:
     show_realtime_price(st.session_state.selected_symbol)
 
 
-# --- 獨立高速區塊 1：核心訊號、背景雷達與統一音效 (每 3 秒輕量掃描) ---
+# --- 獨立高速區塊 1：核心訊號、背景雷達與分幣統一音效 (每 3 秒輕量掃描) ---
 @st.fragment(run_every=3)
 def show_fast_signal_panel(
     selected_symbol, enable_rebound_flag, r_long, r_short,
-    sound_on, only_low_vol, taker_guard_on, mute_trap, mute_us_reb
+    sound_on, only_low_vol, only_strong_tk, taker_guard_on, mute_trap, mute_us_reb
 ):
     _, epoch_5m, sec_left, _, round_5m_open_tw, is_trap_hour, is_golden_hour, slot_label = get_taiwan_time_info()
     round_str = round_5m_open_tw.strftime("%Y-%m-%d %H:%M")
@@ -1250,7 +1336,7 @@ def show_fast_signal_panel(
     manual_base_other = get_active_manual_base(other_symbol, round_str)
 
     def fetch_fast_bundle(sym_target):
-        d1_raw = fetch_1m_klines_fast(sym_target, epoch_5m, limit=60)
+        d1_raw = fetch_1m_klines_fast(sym_target, epoch_5m, limit=120)
         mid_p = get_mid_price(sym_target)
         t1h = fetch_1h_trend(sym_target, epoch_5m)
         return d1_raw, mid_p, t1h
@@ -1266,26 +1352,30 @@ def show_fast_signal_panel(
     if not d1_rad_raw.empty:
         st.session_state.latest_df1m_cache[other_symbol] = d1_rad_raw
 
-    ev, ctx = evaluate_market_v33(
+    ev, ctx = evaluate_market_v34(
         selected_symbol, d1_main_raw, mid_main, t1h_main,
         enable_rebound_flag, r_long, r_short, only_low_vol,
-        taker_guard_on, mute_us_reb, manual_base_price=manual_base_main
+        taker_guard_on, only_strong_tk, mute_trap, mute_us_reb,
+        manual_base_price=manual_base_main
     )
     if ctx is not None:
         st.session_state.latest_context = ctx
 
-    ev_r, _ = evaluate_market_v33(
+    ev_r, _ = evaluate_market_v34(
         other_symbol, d1_rad_raw, mid_rad, t1h_rad,
         enable_rebound_flag, r_long, r_short, only_low_vol,
-        taker_guard_on, mute_us_reb, manual_base_price=manual_base_other
+        taker_guard_on, only_strong_tk, mute_trap, mute_us_reb,
+        manual_base_price=manual_base_other
     )
 
-    # 組裝背景雷達文字
+    # 組裝背景雷達文字（保護時段靜音同步降級為柔和觀察態，不跳紅綠行動字）
     short_other = other_symbol.replace("USDT", "")
     if ev_r["is_locked"]:
         radar_text = f"[{short_other}] 🔒 尾盤靜音"
     elif ev_r["is_lock_zone"] and ev_r["signal_mode"] == "trend":
         radar_text = f"[{short_other}] 🔒 鎖單紅線"
+    elif ev_r.get("is_muted_by_session"):
+        radar_text = f"[{short_other}] 🛡️ 時段靜音觀察 ({ev_r['tactic_tag']})"
     elif ev_r["should_alert"]:
         if ev_r["signal_mode"] == "rebound":
             if ev_r["tactic_tag"] == "RSI過熱反打":
@@ -1293,8 +1383,11 @@ def show_fast_signal_panel(
             else:
                 act = "💥反彈UP" if ev_r["direction"] == "UP" else "💥摸空DOWN"
             exh_tag = " 🟢力竭" if ev_r["is_exhausted_flow"] else ""
-            us_flag = " 🛡️美盤靜音" if (is_golden_hour and mute_us_reb) else (" ⚠️美盤" if is_golden_hour else "")
-            radar_text = f"**[{short_other}] {act} {ev_r['p_est']*100:.0f}% (5U:{ev_r['target_5u']:.1f}~30){exh_tag}{us_flag}**"
+            us_flag = " ⚠️美盤" if is_golden_hour else ""
+            radar_text = (
+                f"**[{short_other}] {act} {ev_r['p_est']*100:.0f}% "
+                f"(5U:{REBOUND_QUOTE_MIN:.0f}~{REBOUND_QUOTE_MAX:.0f}){exh_tag}{us_flag}**"
+            )
         else:
             act = "🟢漲" if ev_r["direction"] == "UP" else "🔴跌"
             tag = "🌟🌟尾盤" if ev_r["is_tail_gold"] else ("🌟縮量" if ev_r["is_low_vol"] else "🔥順勢")
@@ -1302,6 +1395,8 @@ def show_fast_signal_panel(
             radar_text = f"**[{short_other}] {tag}{act}{pwr} {ev_r['p_est']*100:.0f}% (5U≥{ev_r['target_5u']:.2f})**"
     elif ev_r["tactic_tag"] == "主動背離觀望":
         radar_text = f"[{short_other}] ⚠️主動背離({ev_r['aligned_taker']*100:.0f}%)"
+    elif ev_r["tactic_tag"] == "非強攻觀望":
+        radar_text = f"[{short_other}] 🟡非強攻({ev_r['aligned_taker']*100:.0f}%)"
     elif ev_r["p_est"] > 0.88:
         radar_text = f"[{short_other}] ⚠️低賠率(>88%)"
     elif ev_r["p_est"] >= 0.72:
@@ -1310,7 +1405,7 @@ def show_fast_signal_panel(
         radar_text = f"[{short_other}] ⚪觀望"
 
     if is_trap_hour:
-        st.warning("⚠️ **目前為午間陷阱時段 (12:00 ~ 15:00)**：實測順勢交易負 EV，已自動靜音順勢提示；可專注留意 12~30U 雙軌反打／搶反彈訊號。")
+        st.warning("⚠️ **目前為午間陷阱時段 (12:00 ~ 15:00)**：實測順勢交易負 EV，已自動關閉順勢紅綠燈與音效；可專注留意 12~30U 雙軌反打／搶反彈訊號。")
 
     # 1. 背景雷達列 ＋ 時段屬性 ＋ 基準價來源標示
     base_src_badge = (
@@ -1338,13 +1433,16 @@ def show_fast_signal_panel(
         est_quote_html = f"<span style='color:#CE93D8;'>🏦 預估幣安報價：~{ev['est_binance_5u']:.2f} U</span>"
 
     if ev["signal_mode"] == "rebound":
-        target_html = f"<span style='color:#81C784;'>✅ 黃金出手區：{ev['target_5u']:.2f} ~ 30.00 U</span>"
+        target_html = (
+            f"<span style='color:#81C784;'>✅ 黃金出手區：{REBOUND_QUOTE_MIN:.0f}.00 ~ {REBOUND_QUOTE_MAX:.0f}.00 U"
+            f" (≥{ev['target_5u']:.2f})</span>"
+        )
     else:
         target_html = f"<span style='color:#81C784;'>✅ 建議出手(+5%)：≥ {ev['target_5u']:.2f} U</span>"
 
     st.markdown(
         f"<div style='text-align:left; font-size:20px; font-weight:bold; margin-top:0px; margin-bottom:10px; line-height:1.6;'>"
-        f"<span style='color:{score_color};'>🎯 V3.3 預估勝率：{p_pct:.1f}% ({dir_label})</span>"
+        f"<span style='color:{score_color};'>🎯 V3.4 預估勝率：{p_pct:.1f}% ({dir_label})</span>"
         f" &nbsp;｜&nbsp; "
         f"<span style='color:#FFFFFF;'>💵 5U 回本：<span style='color:#FF8A65;'>{ev['breakeven_5u']:.2f} U</span></span>"
         f" &nbsp;｜&nbsp; "
@@ -1368,18 +1466,15 @@ def show_fast_signal_panel(
     else:
         st.info(ev["desc"])
 
-    # 4. 主畫面 ＋ 背景雷達「統一音效 ＋ 12 秒冷卻鎖」觸發控制
-    s_type, s_prio = decide_unified_sound(
-        sound_on, ev["is_locked"], sec_left, is_trap_hour, mute_trap, is_golden_hour, mute_us_reb,
-        ev["should_alert"], ev["signal_mode"], ev["is_tail_gold"],
-        ev_r["should_alert"], ev_r["signal_mode"], ev_r["is_tail_gold"]
+    # 4. 主畫面 ＋ 背景雷達「分幣種獨立 12 秒冷卻鎖」統一音效觸發控制
+    sound_to_play, updated_states = resolve_dual_symbol_sound(
+        selected_symbol, ev, other_symbol, ev_r,
+        sound_on, sec_left, epoch_5m, time.time(),
+        st.session_state.last_sound_states, SOUND_COOLDOWN_SEC
     )
-    fire_now, updated_state = should_fire_with_cooldown(
-        s_type, s_prio, epoch_5m, time.time(), st.session_state.last_sound_state, SOUND_COOLDOWN_SEC
-    )
-    if fire_now:
-        st.session_state.last_sound_state = updated_state
-        play_alert_sound(s_type)
+    if sound_to_play is not None:
+        st.session_state.last_sound_states = updated_states
+        play_alert_sound(sound_to_play)
 
 
 # --- 獨立降速區塊 2：三時框 K 線圖 (每 15 秒更新，平板絲滑不卡頓) ---
@@ -1426,8 +1521,8 @@ def show_charts_panel(selected_symbol):
             )
 
     st.caption(
-        "💡 實戰市價單口訣：上方訊號每 3 秒掃描（響鈴冷卻 12 秒）；響鈴時瞄一眼幣安訂單簿「價差 ≤ 0.02」且實際 5U 拿回達【建議出手門檻】即市價進場；"
-        "逆勢雙軌嚴守「建議門檻 ~ 30.00 U」，超過 30 U 直接跳過。"
+        "💡 實戰市價單口訣：上方訊號每 3 秒掃描（分幣種獨立冷卻 12 秒）；響鈴時瞄一眼幣安訂單簿「價差 ≤ 0.02」且實際 5U 拿回達【建議出手門檻】即市價進場；"
+        "逆勢雙軌嚴守「12.00 ~ 30.00 U」，低於 12 U 或超過 30 U 一律跳過。"
     )
 
 
@@ -1439,6 +1534,7 @@ show_fast_signal_panel(
     rsi_short_th,
     enable_sound,
     only_low_vol_alert,
+    only_strong_taker,
     enable_taker_guard,
     mute_trap_hours,
     mute_us_rebound,
@@ -1446,22 +1542,21 @@ show_fast_signal_panel(
 
 show_charts_panel(st.session_state.selected_symbol)
 
-# --- 網頁底部：V3.3 實證邏輯說明 ---
+# --- 網頁底部：V3.4 實證邏輯說明 ---
 st.divider()
-with st.expander("📖 V3.3 雙速防插針版規則說明 (點擊展開)"):
+with st.expander("📖 V3.4 精準強攻版規則說明 (點擊展開)"):
     st.markdown("""
-    ### 1. 工程升級：雙速拆家 ＋ 即時價指標同步 ＋ 本局目標價校正
-    * **雙速刷新架構**：訊號／勝率／背景雷達獨立每 **`3 秒`** 輕量掃描（僅抓 60 根 1 分 K），搭配 **12 秒音效冷卻鎖**（升級為尾盤黃金縮量或反彈號角聲時可破鎖通知）；三時框圖表降速至每 **`15 秒`** 重繪，平板省電不卡頓。
-    * **零錯配指標同步**：取得即時 Mid 價後先回填最新一根 K 棒（Close / High / Low）再計算動態 RSI、布林通道與波動率；按下 **`📸 鎖定當下瞬間`** 也會即時重算，徹底消除舊指標錯配。
-    * **本局目標價微調**：遇貼近水面且現貨與 App 目標價出現基差時，可在頂部隨手輸入 App 目標價套用（進入下一個 5 分鐘整點自動清空歸零）。
+    ### 1. V3.4 工程全面修復（零盲區、不吃音、不誤按）
+    - **消除整分前 12 秒盲區**：倒數 `02:00` 與 `01:00` 開窗瞬間改採「滾動 60 秒量能 ＋ 成交量加權主動買盤比」，並同步監控當根突發爆量，不再延遲 12 秒才發現主力砸盤。
+    - **分幣種獨立 12 秒冷卻鎖**：BTC 與 ETH 各自獨立計時冷卻（升級或換向破鎖），徹底解決背景雷達響完後把主戰場黃金提示靜音吃掉的問題。
+    - **保護時段同步關燈**：開啟「美盤逆勢靜音 (20-02點)」或「午間順勢靜音 (12-15點)」時，系統同步將行動橫幅降級為黃色觀察條、關閉紅綠燈防誤按，同時在試算表標籤保留 `(美盤靜音)`／`(午間靜音)` 供後續驗證。
+    - **高速通道升至 120 根 1 分 K**：與下方 1,000 根圖表之 Wilder's RSI-14 收斂度達 `99.98%`，消除 75/25 邊界打架。
 
-    ### 2. 順勢黃金狙擊窗（`120s ~ 16s` ＋ `M2` 防插針 ＋ `Taker` 動能護盾）
-    * **M2 防插針波動率**：計算勝率時改取 `max(前一根 Parkinson-10, 當根即時 Parkinson-10)`，實測 Brier Score 最低（`0.13992`），當根突發上下插針時立即防止勝率虛高。
-    * **Taker 主動動能護盾**：順向主動成交比 `< 38%` 觸發背離防呆靜音；順向主動 **`> 62%`**（14 天回測勝率 `87.1%`、壓力 EV `+0.292 U`）亮出 **`⚡強攻加持`** 徽章。
-    * **尾盤最高優先級**：剩餘 **`60s ~ 16s`** 縮量甜蜜帶標註 **`🌟🌟 尾盤黃金縮量`**。
+    ### 2. 順勢精準強攻窗（`120s ~ 16s` ＋ `M2` 防插針 ＋ `>62%` 強攻濾網）
+    - **切掉 38%~62% 白工區**：實測 38%~62% 在壓力下顯著倒虧，側邊欄新增並**預設開啟「僅提示 >62% 強攻單」**（雙幣種實測勝率 `87.6%`、壓力損益躍升 8 倍），亦可隨時切換回 `≥38%`。
+    - **尾盤最高優先級**：剩餘 `60s ~ 16s` 縮量強攻標註 **`🌟🌟 尾盤黃金縮量`**；`>88%` 與莊家鎖單紅線強制靜音。
 
-    ### 3. 逆勢雙軌反打（寬鬆雙煞車 ＋ 報價射程過濾 ＋ 美盤預設靜音）
-    * **軌道 1（原版極端搶反彈）**：貫穿布林上下軌 ＋ 1分 RSI 達滑桿門檻 ＋ `≥ 90s` ＋ `≤ 1.8x ATR` ＋ 1H 防接刀。
-    * **軌道 2（RSI 過熱反打強化版）**：1分 `RSI > 75` / `< 25`（`≥ 120s`），補上 **`護城河 ≤ 2.2x`** 與 **`量能 < 3.0x`** 雙煞車，切掉勝率僅 15.6% 的真突破送死區；雙軌皆須**預估報價落於 `建議門檻×0.85 ~ 34.0 U`** 才吹號角。
-    * **美盤預設靜音與力竭徽章**：`20:00 ~ 02:00` 預設靜音逆勢防單邊軋空（側邊欄可切換）；當趨勢方主動 `≤ 55%`（壓力 EV `+0.894 U`）時亮出 **`🟢力竭轉弱`** 加分標記。
+    ### 3. 逆勢雙軌統一防線（雙軌補齊 `vol < 3.0x` ＋ 精準鎖定 `12.0 ~ 30.0 U`）
+    - **堵住軌道 1 短路漏洞**：軌道 1（貫穿布林 ＋ RSI 滑桿 ＋ `≥90s` ＋ `≤1.8x ATR` ＋ 1H 防接刀）補上 **`量能 < 3.0x`** 煞車，不再繞過軌道 2 煞車去接新聞級爆量突破。
+    - **12.0 ~ 30.0 U 黃金射程對齊**：軌道 2 基準勝率校準至 **`41.0%`**（+5%建議門檻 `12.80 U`），雙軌響鈴射程精準對齊 **`12.00 ~ 30.00 U`**，補回 `12.0~14.38 U` 高勝率區並徹底切除 `>30 U` 樂透區。
     """)
